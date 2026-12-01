@@ -45,6 +45,12 @@ class Drone:
 
         self.time = 0.0
         self.is_busy = False
+        self.carrying_trash = None
+        self.crashed = False
+        self.crash_reason: str | None = None
+        self.crash_scale: float = 1.0
+        self.fall_vx: float = 0.0
+        self.fall_vy: float = 0.0
 
         self.spritesheet = SpriteSheet(xml_path)
         self.sprite = AnimatedSprite(self.spritesheet, default_anim="idle", fps=8.0)
@@ -61,7 +67,7 @@ class Drone:
             self.sprite.play("idle", loop=True, fps=6.0)
 
     def turn_left(self):
-        if self.is_busy:
+        if self.is_busy or self.crashed:
             return
         self.heading = (self.heading - 1) % 4
         self.start_angle = self.angle
@@ -72,7 +78,7 @@ class Drone:
         SoundManager.get_instance().play_drone_turn()
 
     def turn_right(self):
-        if self.is_busy:
+        if self.is_busy or self.crashed:
             return
         self.heading = (self.heading + 1) % 4
         self.start_angle = self.angle
@@ -83,16 +89,37 @@ class Drone:
         SoundManager.get_instance().play_drone_turn()
 
     def move_forward(self, level) -> bool:
-        if self.is_busy or self.is_moving:
+        if self.is_busy or self.is_moving or self.crashed:
             return False
 
         dcol, drow = self.DIR_OFFSETS[self.heading]
         nxt_c = self.col + dcol
         nxt_r = self.row + drow
 
-        if level.is_air(nxt_c, nxt_r) or getattr(level, "is_obstacle", lambda c, r: False)(nxt_c, nxt_r):
+        is_air_tile = level.is_air(nxt_c, nxt_r)
+        is_obs_tile = bool(getattr(level, "is_obstacle", lambda c, r: False)(nxt_c, nxt_r))
+        if is_air_tile or is_obs_tile:
             from sound.SoundManager import SoundManager
-            SoundManager.get_instance().play_obstacle_hit()
+            sm = SoundManager.get_instance()
+            self.crashed = True
+            if is_air_tile:
+                self.crash_reason = "fall"
+                self.fall_vx = dcol * 45.0
+                self.fall_vy = drow * 45.0
+                sm.play_drone_fall()
+            else:
+                self.crash_reason = "obstacle"
+                sm.play_drone_crash()
+            if hasattr(level, "particles") and level.particles:
+                level.particles.emit(
+                    self.x,
+                    self.y,
+                    count=22 if is_obs_tile else 12,
+                    color=(255, 105, 60) if is_obs_tile else (140, 190, 255),
+                    speed_range=(45.0, 145.0),
+                    life_range=(0.25, 0.55),
+                    size_range=(2.5, 5.0),
+                )
             return False
 
         self.start_move(nxt_c, nxt_r, level)
@@ -122,10 +149,22 @@ class Drone:
             if on_complete:
                 on_complete()
 
-        self.sprite.play("pickup", loop=False, fps=8.0, on_finish=_finish)
+        speed_scale = 0.7 / self.move_duration if self.move_duration > 0 else 1.0
+        self.sprite.play("pickup", loop=False, fps=8.0 * speed_scale, on_finish=_finish)
 
     def update(self, dt: float = 0.016):
         self.time += dt
+
+        if self.crashed:
+            if self.crash_reason == "fall":
+                self.crash_scale = max(0.05, self.crash_scale - dt * 1.4)
+                self.x += self.fall_vx * dt
+                self.y += (self.fall_vy + 60.0) * dt
+                self.angle += 180.0 * dt
+            else:
+                self.crash_scale = max(0.0, self.crash_scale - dt * 2.2)
+            self.sprite.update(dt)
+            return
 
         if self.is_turning:
             self.turn_speed = 1.0 / self.move_duration
@@ -207,8 +246,19 @@ class Drone:
             (2, 3, 6, shadow_alpha),
             ((shadow_w - core_w) // 2, (shadow_h - core_h) // 2, core_w, core_h),
         )
-        screen.blit(shadow_surf, (ground_x - shadow_w // 2, ground_y - shadow_h // 2))
+        if not (self.crashed and self.crash_reason == "fall"):
+            screen.blit(shadow_surf, (ground_x - shadow_w // 2, ground_y - shadow_h // 2))
 
         # Render the drone sprite itself above the ground shadow
-        drone_scale = 1.05 * zoom
-        self.sprite.render(screen, draw_x, draw_y, angle=self.angle, scale=drone_scale)
+        drone_scale = 1.05 * zoom * self.crash_scale
+        if drone_scale > 0.02:
+            self.sprite.render(screen, draw_x, draw_y, angle=self.angle, scale=drone_scale)
+
+        if self.carrying_trash is not None:
+            cargo_r = max(3, int(6 * zoom))
+            cargo_col = getattr(self.carrying_trash, "color", (46, 204, 113))
+            cargo_border = getattr(self.carrying_trash, "border_color", (220, 255, 230))
+            cx, cy = draw_x, draw_y - int(18 * zoom)
+            pygame.draw.circle(screen, (15, 20, 28), (cx, cy), cargo_r + 2)
+            pygame.draw.circle(screen, cargo_col, (cx, cy), cargo_r)
+            pygame.draw.circle(screen, cargo_border, (cx, cy), cargo_r, width=1)

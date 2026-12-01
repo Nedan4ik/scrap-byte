@@ -68,6 +68,15 @@ class SaveManager:
         data = self.load_level(level_index)
         return bool(data and data.get("completed", False))
 
+    def get_level_stars(self, level_index: int) -> int:
+        data = self.load_level(level_index)
+        if not data:
+            return 0
+        try:
+            return max(0, min(3, int(data.get("stars", 0))))
+        except Exception:
+            return 0
+
     def is_level_unlocked(self, level_index: int) -> bool:
         if level_index <= 1:
             return True

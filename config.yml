@@ -1,0 +1,7 @@
+sound:
+  enabled: true
+  volume: 1.0
+display:
+  fullscreen: false
+gameplay:
+  speed_multiplier: 4

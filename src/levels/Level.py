@@ -1,7 +1,9 @@
 from __future__ import annotations
 import math
+import random
 import pygame
 from entities.Drone import Drone
+from entities.Particles import ParticleSystem
 from levels.Block import Block
 from levels.Trash import Trash
 
@@ -41,6 +43,12 @@ class Level:
         self.camera_x: float = 0.0
         self.camera_y: float = 0.0
         self.camera_initialized: bool = False
+        self.particles = ParticleSystem()
+        self._thruster_timer: float = 0.0
+        self._ambient_particle_timer: float = 0.0
+        self._item_particle_timer: float = 0.0
+        self.time_limit: float | None = 180.0 if level_index == 3 else (240.0 if level_index >= 4 else None)
+        self.time_remaining: float | None = self.time_limit
 
         if info is not None:
             self.info: str = info
@@ -113,10 +121,71 @@ class Level:
     def is_obstacle(self, col: int, row: int) -> bool:
         if row < 0 or row >= self.rows or col < 0 or col >= self.cols:
             return False
-        return bool(getattr(self.blocks[row][col], "is_obstacle", False))
+        blk = self.blocks[row][col]
+        if getattr(blk, "is_obstacle", False):
+            return True
+        if getattr(blk, "is_gate", False) and not getattr(blk, "gate_open", False):
+            return True
+        return False
 
     def is_walkable(self, col: int, row: int) -> bool:
         return (not self.is_air(col, row)) and (not self.is_obstacle(col, row))
+
+    def get_terminal_positions(self) -> list[tuple[int, int]]:
+        res = []
+        for r in range(self.rows):
+            for c in range(self.cols):
+                blk = self.blocks[r][c]
+                if getattr(blk, "is_terminal", False) and not getattr(blk, "terminal_activated", False):
+                    res.append((c, r))
+        return res
+
+    def are_gates_open(self) -> bool:
+        gates = [b for row in self.blocks for b in row if getattr(b, "is_gate", False)]
+        return bool(gates and all(getattr(b, "gate_open", False) for b in gates))
+
+    def activate_terminal_at(self, col: int, row: int) -> bool:
+        if row < 0 or row >= self.rows or col < 0 or col >= self.cols:
+            return False
+        blk = self.blocks[row][col]
+        if not getattr(blk, "is_terminal", False) or getattr(blk, "terminal_activated", False):
+            return False
+        blk.terminal_activated = True
+        for r_row in self.blocks:
+            for b in r_row:
+                if getattr(b, "is_gate", False):
+                    b.gate_open = True
+                    if hasattr(self, "particles") and self.particles:
+                        bx, by = self.get_block_center(col, row)
+                        self.particles.emit(bx, by, count=18, color=(78, 225, 190), speed_range=(45.0, 140.0))
+        return True
+
+    def has_bin(self) -> bool:
+        return any(getattr(t, "is_bin", False) for t in self.trashItems)
+
+    def get_bin_positions(self) -> list[tuple[int, int]]:
+        return [
+            self.world_to_grid(t.x, t.y)
+            for t in self.trashItems
+            if getattr(t, "is_bin", False) and not t.collected
+        ]
+
+    def get_remaining_trash_positions(self) -> list[tuple[int, int]]:
+        return [
+            self.world_to_grid(t.x, t.y)
+            for t in self.trashItems
+            if not getattr(t, "is_bin", False) and not t.collected
+        ]
+
+    def is_completed(self) -> bool:
+        collectibles = [t for t in self.trashItems if not getattr(t, "is_bin", False)]
+        if not collectibles:
+            return False
+        if not all(t.collected for t in collectibles):
+            return False
+        if getattr(self.drone, "carrying_trash", None) is not None:
+            return False
+        return True
 
     def get_block_center(self, col: int, row: int) -> tuple[float, float]:
         cx = self.origin_x + col * self.tile_size + self.tile_size / 2.0
@@ -141,6 +210,54 @@ class Level:
 
     def update(self, dt: float = 0.016, screen_w: int = 800, screen_h: int = 600, zoom: float = 1.0):
         self.drone.update(dt)
+        if getattr(self.drone, "is_moving", False):
+            self._thruster_timer += dt
+            if self._thruster_timer >= 0.04:
+                self._thruster_timer = 0.0
+                self.particles.emit(
+                    self.drone.x,
+                    self.drone.y + 4,
+                    count=2,
+                    color=(90, 210, 255),
+                    speed_range=(15.0, 45.0),
+                    life_range=(0.18, 0.35),
+                    size_range=(2.0, 3.5),
+                )
+        else:
+            self._thruster_timer = 0.0
+
+        self._ambient_particle_timer += dt
+        if self._ambient_particle_timer >= 0.18:
+            self._ambient_particle_timer = 0.0
+            px = self.origin_x + random.uniform(0.0, max(1.0, self.cols * self.tile_size))
+            py = self.origin_y + random.uniform(0.0, max(1.0, self.rows * self.tile_size))
+            self.particles.emit(
+                px,
+                py,
+                count=1,
+                color=(110, 140, 195),
+                speed_range=(6.0, 18.0),
+                life_range=(0.7, 1.4),
+                size_range=(1.5, 2.8),
+            )
+
+        self._item_particle_timer += dt
+        if self._item_particle_timer >= 0.32 and self.trashItems:
+            self._item_particle_timer = 0.0
+            active_items = [t for t in self.trashItems if not t.collected]
+            if active_items:
+                chosen = random.choice(active_items)
+                self.particles.emit(
+                    chosen.x,
+                    chosen.y - 4,
+                    count=2,
+                    color=getattr(chosen, "color", (78, 201, 176)),
+                    speed_range=(10.0, 28.0),
+                    life_range=(0.35, 0.7),
+                    size_range=(1.8, 3.2),
+                )
+
+        self.particles.update(dt)
         for t in self.trashItems:
             t.update(dt)
         if not self.camera_initialized:
@@ -177,6 +294,7 @@ class Level:
             t.render(screen, self.camera_x, self.camera_y, zoom=zoom)
 
         self.drone.render(screen, offset_x=self.camera_x, offset_y=self.camera_y, zoom=zoom)
+        self.particles.render(screen, offset_x=self.camera_x, offset_y=self.camera_y, zoom=zoom)
 
     def to_dict(self) -> dict:
         return {
@@ -222,6 +340,23 @@ class Level:
         self.drone.start_angle = self.drone.angle
         self.drone.is_turning = False
         self.drone.turn_progress = 1.0
+        self.drone.carrying_trash = None
+        self.drone.crashed = False
+        self.drone.crash_reason = None
+        self.drone.crash_scale = 1.0
+        self.drone.fall_vx = 0.0
+        self.drone.fall_vy = 0.0
+
+        for r_row in self.blocks:
+            for b in r_row:
+                if getattr(b, "is_gate", False):
+                    b.gate_open = False
+                if getattr(b, "is_terminal", False):
+                    b.terminal_activated = False
+
+        self.time_remaining = self.time_limit
+        if hasattr(self, "particles") and self.particles:
+            self.particles.clear()
 
         cam_data = data.get("camera", {})
         if "x" in cam_data and "y" in cam_data:

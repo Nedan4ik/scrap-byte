@@ -41,8 +41,8 @@ class LevelsScreen(Screen):
         self.level_buttons: list[MenuButton] = []
         btn_style = {
             "width": 360,
-            "height": 52,
-            "font_size": 17,
+            "height": 46,
+            "font_size": 16,
         }
 
         sm = self.game.saveManager if self.game and hasattr(self.game, "saveManager") else None
@@ -50,6 +50,7 @@ class LevelsScreen(Screen):
         for idx in range(1, Levels.COUNT + 1):
             unlocked = sm.is_level_unlocked(idx) if sm else (idx == 1)
             completed = sm.is_level_completed(idx) if sm else False
+            stars = sm.get_level_stars(idx) if (sm and hasattr(sm, "get_level_stars")) else (1 if completed else 0)
             title = Levels.get_title(idx)
 
             if not unlocked:
@@ -64,8 +65,12 @@ class LevelsScreen(Screen):
                     )
                 )
             else:
-                tag = " [ПРОЙДЕН]" if completed else ""
-                icon = "✔" if completed else "▶"
+                if completed:
+                    s_count = max(1, stars)
+                    tag = f" [{'★' * s_count}{'☆' * (3 - s_count)}]"
+                else:
+                    tag = ""
+                icon = "icon_check" if completed else "icon_play"
                 accent = (78, 201, 176) if completed else (86, 156, 214)
                 btn = self.addWidget(
                     MenuButton(
@@ -86,8 +91,8 @@ class LevelsScreen(Screen):
                 accent_color=(244, 75, 86),
                 onClick=self.on_back,
                 width=360,
-                height=48,
-                font_size=16,
+                height=44,
+                font_size=15,
             )
         )
 
@@ -97,23 +102,23 @@ class LevelsScreen(Screen):
 
     def _update_layout(self, w: int, h: int):
         panel_w = 420
-        panel_h = 360 + len(self.level_buttons) * 60
+        spacing = 52
+        panel_h = 220 + len(self.level_buttons) * spacing
         panel_x = (w - panel_w) // 2
-        panel_y = (h - panel_h) // 2
+        panel_y = max(16, (h - panel_h) // 2)
 
         self.panel.setPosition(panel_x, panel_y)
         self.panel.setSize(panel_w, panel_h)
 
         font_title = self.game.fontManager.getFont("Consolas", 32)
         title_w, _ = font_title.size(self.title_label.text)
-        self.title_label.setPosition(panel_x + (panel_w - title_w) // 2, panel_y + 24)
+        self.title_label.setPosition(panel_x + (panel_w - title_w) // 2, panel_y + 20)
 
         font_sub = self.game.fontManager.getFont("Consolas", 13)
         sub_w, _ = font_sub.size(self.subtitle_label.text)
-        self.subtitle_label.setPosition(panel_x + (panel_w - sub_w) // 2, panel_y + 64)
+        self.subtitle_label.setPosition(panel_x + (panel_w - sub_w) // 2, panel_y + 60)
 
-        start_y = panel_y + 100
-        spacing = 60
+        start_y = panel_y + 92
         for i, btn in enumerate(self.level_buttons):
             bx = panel_x + (panel_w - btn.width) // 2
             btn.setPosition(bx, start_y + i * spacing)

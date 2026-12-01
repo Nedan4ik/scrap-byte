@@ -1,6 +1,9 @@
 from __future__ import annotations
+import math
+import time
 import pygame
 from screen.Screen import Screen
+from screen.components.Button import Button
 from levels.Level import Level
 from levels.Trash import Trash
 from coding.Interpretator import Interpretator
@@ -9,7 +12,7 @@ from coding.ExecutionResult import ExecutionResult
 
 
 class GameScreen(Screen):
-    def __init__(self, level_index: int = 1, restart: bool = False):
+    def __init__(self, level_index: int = 1, restart: bool = False, initial_layout: dict | None = None):
         super().__init__()
 
         self.level_index = level_index
@@ -19,6 +22,9 @@ class GameScreen(Screen):
 
         from levels.Levels import Levels
         self.level = Levels.get(self.level_index)
+        if initial_layout is not None:
+            self.level.load_state(initial_layout)
+        self._initial_layout_snapshot: dict = initial_layout if initial_layout is not None else self.level.to_dict()
         from sound.SoundManager import SoundManager
         SoundManager.get_instance().play_ambient()
         self.last_screen_size: tuple[int, int] = (0, 0)
@@ -34,12 +40,14 @@ class GameScreen(Screen):
 
         self.interpretator = Interpretator(context={"game": self.game, "level": self.level, "drone": self.level.drone}, level_index=self.level_index)
         self._pending_restart_timer: float | None = None
+        self._pending_next_level_timer: float | None = None
+        self._last_frame_time: float = time.perf_counter()
         self.code_editor = self.addWidget(
             Renderer(
-                x=400,
-                y=20,
-                width=380,
-                height=560,
+                x=460,
+                y=244,
+                width=320,
+                height=336,
                 interpretator=self.interpretator,
                 level=self.level,
                 on_run=self._handle_run_started,
@@ -51,6 +59,27 @@ class GameScreen(Screen):
         if saved and "editor" in saved:
             editor_data = {k: v for k, v in saved["editor"].items() if k not in ("tabs", "active_tab")}
             self.code_editor.load_dict(editor_data)
+
+        self.speed_options = [1, 2, 4]
+        from game.ConfigManager import ConfigManager
+        saved_mult = int(ConfigManager.get_instance().get("gameplay", "speed_multiplier", 1))
+        self.speed_index = self.speed_options.index(saved_mult) if saved_mult in self.speed_options else 0
+        self.speed_button = self.addWidget(
+            Button(
+                x=600,
+                y=20,
+                width=200,
+                height=44,
+                text="Скорость: 1x",
+                onClick=self.cycle_speed,
+                font_size=18,
+                bg_color=(32, 38, 52),
+                hover_color=(48, 58, 78),
+                text_color=(220, 230, 245),
+                border_radius=10,
+            )
+        )
+        self._apply_speed()
 
         self.zoom = 1.0
         self.target_zoom = 1.0
@@ -78,6 +107,10 @@ class GameScreen(Screen):
             self.target_zoom = max(self.min_zoom, self.target_zoom / 1.15)
 
     def mouseClicked(self, mouseX: int, mouseY: int, button: int):
+        if self.speed_button.visible and self.speed_button.isHovered(mouseX, mouseY):
+            super().mouseClicked(mouseX, mouseY, button)
+            return
+
         if self.code_editor.visible and self.code_editor.isHovered(mouseX, mouseY):
             super().mouseClicked(mouseX, mouseY, button)
             return
@@ -106,6 +139,11 @@ class GameScreen(Screen):
         super().mouseReleased(mouseX, mouseY, button)
 
     def keyPressed(self, keyCode: int):
+        if keyCode == pygame.K_F5:
+            if self.code_editor:
+                self.code_editor.runCode()
+            return
+
         mods = pygame.key.get_mods()
         ctrl_pressed = bool(mods & pygame.KMOD_CTRL)
 
@@ -115,7 +153,9 @@ class GameScreen(Screen):
                 return
 
             if keyCode == pygame.K_ESCAPE:
-                if self.code_editor.info_open:
+                if getattr(self.code_editor, "autocomplete_items", None):
+                    self.code_editor.autocomplete_items = []
+                elif self.code_editor.info_open:
                     self.code_editor.info_open = False
                 else:
                     self.code_editor.is_focused = False
@@ -130,6 +170,8 @@ class GameScreen(Screen):
         if keyCode == pygame.K_ESCAPE:
             if self.interpretator:
                 self.interpretator.stop()
+            from sound.SoundManager import SoundManager
+            SoundManager.get_instance().stop_low_time_music()
             self.save_progress()
             from screen.impl.MainMenuScreen import MainMenuScreen
             if self.game:
@@ -146,6 +188,7 @@ class GameScreen(Screen):
             saved = self.game.saveManager.load_level(self.level_index)
 
         self.level = Levels.get(self.level_index)
+        self._initial_layout_snapshot = self.level.to_dict()
         self._level_completed = bool(saved and saved.get("completed", False))
         self.interpretator.set_context(level=self.level, drone=self.level.drone)
         self.interpretator.set_level_restrictions(self.level_index)
@@ -153,26 +196,55 @@ class GameScreen(Screen):
         if saved and "editor" in saved:
             editor_data = {k: v for k, v in saved["editor"].items() if k not in ("tabs", "active_tab")}
             self.code_editor.load_dict(editor_data)
+
+        self.speed_options = [1, 2, 4]
+        from game.ConfigManager import ConfigManager
+        saved_mult = int(ConfigManager.get_instance().get("gameplay", "speed_multiplier", 1))
+        self.speed_index = self.speed_options.index(saved_mult) if saved_mult in self.speed_options else 0
+        self.speed_button = self.addWidget(
+            Button(
+                x=600,
+                y=20,
+                width=200,
+                height=44,
+                text="Скорость: 1x",
+                onClick=self.cycle_speed,
+                font_size=18,
+                bg_color=(32, 38, 52),
+                hover_color=(48, 58, 78),
+                text_color=(220, 230, 245),
+                border_radius=10,
+            )
+        )
+        self._apply_speed()
         for tab in self.code_editor.tabs:
             if tab.title == "Информация о уровне":
                 tab.set_text(self.level.get_level_info())
         self.level.camera_initialized = False
         self._notified_completion = False
+        self._apply_speed()
         w = self.game.window.width if self.game and self.game.window else 800
         h = self.game.window.height if self.game and self.game.window else 600
         self.level.center_on_drone(w, h, self.zoom)
         self.save_progress()
 
-    def restart_level(self):
+    def restart_level(self, preserve_layout: bool = False):
         self._pending_restart_timer = None
+        self._pending_next_level_timer = None
         if self.interpretator:
             self.interpretator.stop()
         from sound.SoundManager import SoundManager
-        SoundManager.get_instance().stop_drone_move()
+        sm = SoundManager.get_instance()
+        sm.stop_drone_move()
+        sm.stop_low_time_music()
+        saved_layout = getattr(self, "_initial_layout_snapshot", None) if preserve_layout else None
         self.load_level(self.level_index)
+        if saved_layout is not None:
+            self.level.load_state(saved_layout)
+            self._initial_layout_snapshot = saved_layout
         self.code_editor.set_status("Уровень перезапущен. Попробуй еще раз!", (180, 190, 210))
         if self.game and hasattr(self.game, "openScreen") and getattr(self.game, "window", None) and getattr(self.game.window, "window", None):
-            new_screen = GameScreen(level_index=self.level_index, restart=True)
+            new_screen = GameScreen(level_index=self.level_index, restart=True, initial_layout=saved_layout)
             new_screen.code_editor.show_console = True
             new_screen.code_editor.console_logs = list(self.code_editor.console_logs)
             if hasattr(self, "code_editor") and getattr(self.code_editor, "tabs", None):
@@ -182,28 +254,142 @@ class GameScreen(Screen):
             new_screen.code_editor.set_status("Уровень перезапущен. Попробуй еще раз!", (180, 190, 210))
             self.game.openScreen(new_screen, use_transition=True)
 
+    def cycle_speed(self):
+        self.speed_index = (self.speed_index + 1) % len(self.speed_options)
+        from game.ConfigManager import ConfigManager
+        ConfigManager.get_instance().set("gameplay", "speed_multiplier", self.speed_options[self.speed_index])
+        self._apply_speed()
+
+    def _apply_speed(self):
+        mult = self.speed_options[self.speed_index]
+        if hasattr(self, "speed_button") and self.speed_button:
+            self.speed_button.text = f"Скорость: {mult}x"
+        if hasattr(self, "interpretator") and self.interpretator:
+            self.interpretator.action_delay = 0.4 / mult
+            self.interpretator.check_delay = 0.1 / mult
+        if hasattr(self, "level") and self.level and getattr(self.level, "drone", None):
+            self.level.drone.move_duration = 0.7 / mult
+            self.level.drone.turn_duration = 0.7 / mult
+
+    def _calculate_stars(self, lines_count: int, steps_count: int) -> int:
+        par_lines = {1: 18, 2: 16, 3: 18, 4: 28, 5: 32}.get(self.level_index, 24)
+        par_steps = {1: 22, 2: 24, 3: 32, 4: 110, 5: 120}.get(self.level_index, 40)
+        stars = 1
+        if lines_count <= par_lines:
+            stars += 1
+        if steps_count <= par_steps:
+            stars += 1
+        return stars
+
+    def next_level(self):
+        self._pending_next_level_timer = None
+        from levels.Levels import Levels
+        if self.level_index >= Levels.COUNT:
+            return
+        if self.interpretator:
+            self.interpretator.stop()
+        from sound.SoundManager import SoundManager
+        sm = SoundManager.get_instance()
+        sm.stop_drone_move()
+        sm.stop_low_time_music()
+        nxt = self.level_index + 1
+        if self.game and hasattr(self.game, "openScreen") and getattr(self.game, "window", None) and getattr(self.game.window, "window", None):
+            new_screen = GameScreen(level_index=nxt)
+            new_screen.speed_index = self.speed_index
+            new_screen._apply_speed()
+            self.game.openScreen(new_screen, use_transition=True)
+        else:
+            self.load_level(nxt)
+
     def _handle_run_started(self, code: str):
         self._pending_restart_timer = None
+        self._pending_next_level_timer = None
 
     def _handle_execution_finished(self, result: ExecutionResult | None = None):
-        all_collected = bool(not self.level.trashItems or all(t.collected for t in self.level.trashItems))
+        if getattr(self.level.drone, "crashed", False):
+            reason = getattr(self.level.drone, "crash_reason", None)
+            msg = "Дрон упал в пропасть! Перезапуск..." if reason == "fall" else "Дрон разбился о препятствие! Перезапуск..."
+            self.code_editor.set_status(msg, (245, 95, 85))
+            if self._pending_restart_timer is None:
+                self._pending_restart_timer = 0.9
+            return
+
+        if getattr(self.level.drone, "crashed", False) and self._pending_restart_timer is None and not self._level_completed:
+            if self.interpretator:
+                self.interpretator.stop()
+            reason = getattr(self.level.drone, "crash_reason", None)
+            msg = "Дрон упал в пропасть! Перезапуск..." if reason == "fall" else "Дрон разбился о препятствие! Перезапуск..."
+            self.code_editor.set_status(msg, (245, 95, 85))
+            self._pending_restart_timer = 0.9
+
+        if (
+            getattr(self.level, "time_remaining", None) is not None
+            and not self._level_completed
+            and self._pending_restart_timer is None
+            and self._pending_next_level_timer is None
+        ):
+            speed_mult = self.speed_options[self.speed_index] if hasattr(self, "speed_options") else 1
+            self.level.time_remaining = max(0.0, self.level.time_remaining - real_dt * speed_mult)
+            if self.level.time_remaining <= 0.0:
+                if self.interpretator:
+                    self.interpretator.stop()
+                self.code_editor.console_logs.append(("⏱ [Время вышло! Перезапуск уровня...]", (245, 95, 85)))
+                self.code_editor.set_status("Время вышло! Перезапуск...", (245, 95, 85))
+                self._pending_restart_timer = 0.8
+
+        all_collected = self.level.is_completed()
         if not all_collected:
-            self.code_editor.console_logs.append(("⚠ [Собран не весь мусор. Перезапуск уровня...]", (245, 160, 60)))
-            self.code_editor.set_status("Не весь мусор собран. Перезапуск...", (245, 160, 60))
+            if getattr(self.level.drone, "carrying_trash", None) is not None:
+                msg = "Груз не сдан в корзину! Отвези его и вызови drop()."
+                self.code_editor.console_logs.append((f"⚠ [{msg}]", (245, 160, 60)))
+                self.code_editor.set_status(msg, (245, 160, 60))
+            else:
+                self.code_editor.console_logs.append(("⚠ [Собран не весь мусор. Перезапуск уровня...]", (245, 160, 60)))
+                self.code_editor.set_status("Не весь мусор собран. Перезапуск...", (245, 160, 60))
             self._pending_restart_timer = 0.6
         else:
             self._level_completed = True
+            code_text = self.code_editor.getActiveCode() if hasattr(self.code_editor, "getActiveCode") else ""
+            lines_count = sum(1 for ln in code_text.splitlines() if ln.strip() and not ln.strip().startswith("#"))
+            steps_count = getattr(self.interpretator, "steps_count", 0)
+            stars = self._calculate_stars(lines_count, steps_count)
+            self._last_stars = stars
             self.save_progress()
             from sound.SoundManager import SoundManager
-            SoundManager.get_instance().play_level_win()
-            self.code_editor.console_logs.append(("★ [Превосходно! Весь мусор собран!]", (78, 201, 176)))
-            self.code_editor.set_status(f"Сектор {self.level_index} зачищен!", (78, 201, 176))
+            sm = SoundManager.get_instance()
+            sm.stop_low_time_music()
+            sm.play_level_win()
+            if hasattr(self.level, "particles") and self.level.particles:
+                for col in ((78, 225, 190), (241, 196, 15), (86, 180, 255)):
+                    self.level.particles.emit(
+                        self.level.drone.x,
+                        self.level.drone.y,
+                        count=14,
+                        color=col,
+                        speed_range=(60.0, 170.0),
+                        life_range=(0.4, 0.85),
+                        size_range=(3.0, 5.5),
+                    )
+            star_str = "★" * stars + "☆" * (3 - stars)
+            from levels.Levels import Levels
+            if self.level_index < Levels.COUNT:
+                self._pending_next_level_timer = 1.5
+                self.code_editor.console_logs.append((f"{star_str} [Сектор зачищен! Шагов: {steps_count}, Строк: {lines_count}. Переход через 1.5с...]", (78, 201, 176)))
+                self.code_editor.set_status(f"Сектор {self.level_index} зачищен! {star_str} Переход через 1.5с...", (78, 201, 176))
+            else:
+                self.code_editor.console_logs.append((f"{star_str} [Сектор зачищен! Шагов: {steps_count}, Строк: {lines_count}]", (78, 201, 176)))
+                self.code_editor.set_status(f"Сектор {self.level_index} зачищен! {star_str} (Ш:{steps_count} С:{lines_count})", (78, 201, 176))
 
     def save_progress(self):
         if self.game and hasattr(self.game, "saveManager") and self.game.saveManager:
             data = self.level.to_dict()
-            all_collected = bool(self.level.trashItems and all(t.collected for t in self.level.trashItems))
+            all_collected = self.level.is_completed()
             data["completed"] = all_collected or getattr(self, "_level_completed", False)
+            old_stars = self.game.saveManager.get_level_stars(self.level_index) if hasattr(self.game.saveManager, "get_level_stars") else 0
+            cur_stars = getattr(self, "_last_stars", 0)
+            best_stars = max(old_stars, cur_stars)
+            if best_stars > 0:
+                data["stars"] = best_stars
             if hasattr(self, "code_editor") and self.code_editor:
                 data["editor"] = {
                     "x": int(self.code_editor.x),
@@ -216,15 +402,19 @@ class GameScreen(Screen):
             self.game.saveManager.save_level(self.level_index, data)
 
     def render(self, screen: pygame.Surface, mouseX: int, mouseY: int):
+        now = time.perf_counter()
+        real_dt = max(0.001, min(0.1, now - getattr(self, "_last_frame_time", now)))
+        self._last_frame_time = now
         dt = 0.016
         w, h = screen.get_size()
 
         if (w, h) != self.last_screen_size:
             self.last_screen_size = (w, h)
             if not getattr(self.code_editor, "custom_layout", False):
-                ed_w = min(420, max(330, int(w * 0.44)))
-                self.code_editor.setPosition(w - ed_w - 15, 15)
-                self.code_editor.setSize(ed_w, h - 30)
+                ed_w = min(420, max(320, int(w * 0.36)))
+                ed_h = min(440, max(280, int(h * 0.56)), max(240, h - 100))
+                self.code_editor.setPosition(w - ed_w - 20, h - ed_h - 20)
+                self.code_editor.setSize(ed_w, ed_h)
             else:
                 nx = max(0, min(self.code_editor.x, max(0, w - 80)))
                 ny = max(0, min(self.code_editor.y, max(0, h - 80)))
@@ -270,16 +460,83 @@ class GameScreen(Screen):
         self.level.update(dt, screen_w=w, screen_h=h, zoom=self.zoom)
         self.level.render(screen, zoom=self.zoom)
 
-        all_collected = bool(self.level.trashItems and all(t.collected for t in self.level.trashItems))
+        if getattr(self.level.drone, "crashed", False) and self._pending_restart_timer is None and not self._level_completed:
+            if self.interpretator:
+                self.interpretator.stop()
+            reason = getattr(self.level.drone, "crash_reason", None)
+            msg = "Дрон упал в пропасть! Перезапуск..." if reason == "fall" else "Дрон разбился о препятствие! Перезапуск..."
+            self.code_editor.set_status(msg, (245, 95, 85))
+            self._pending_restart_timer = 0.9
+
+        if (
+            getattr(self.level, "time_remaining", None) is not None
+            and not self._level_completed
+            and self._pending_restart_timer is None
+            and self._pending_next_level_timer is None
+        ):
+            speed_mult = self.speed_options[self.speed_index] if hasattr(self, "speed_options") else 1
+            self.level.time_remaining = max(0.0, self.level.time_remaining - real_dt * speed_mult)
+            if self.level.time_remaining <= 0.0:
+                if self.interpretator:
+                    self.interpretator.stop()
+                self.code_editor.console_logs.append(("⏱ [Время вышло! Перезапуск уровня...]", (245, 95, 85)))
+                self.code_editor.set_status("Время вышло! Перезапуск...", (245, 95, 85))
+                self._pending_restart_timer = 0.8
+
+        all_collected = self.level.is_completed()
         if all_collected and not self._notified_completion:
             self._notified_completion = True
-            nxt = 2 if self.level_index == 1 else 1
-            self.code_editor.set_status(f"Сектор {self.level_index} зачищен! Нажмите N для Сектора {nxt}", (78, 201, 176))
+            from levels.Levels import Levels
+            nxt = self.level_index + 1 if self.level_index < Levels.COUNT else 1
+            self.code_editor.set_status(f"Сектор {self.level_index} зачищен! Следующий: Сектор {nxt}", (78, 201, 176))
+
+        if hasattr(self, "speed_button") and self.speed_button:
+            self.speed_button.setPosition(w - self.speed_button.width - 20, 20)
 
         if self._pending_restart_timer is not None:
             self._pending_restart_timer -= dt
             if self._pending_restart_timer <= 0:
                 self._pending_restart_timer = None
-                self.restart_level()
+                self.restart_level(preserve_layout=True)
+
+        if self._pending_next_level_timer is not None:
+            self._pending_next_level_timer -= dt
+            if self._pending_next_level_timer <= 0:
+                self._pending_next_level_timer = None
+                self.next_level()
 
         super().render(screen, mouseX, mouseY)
+
+        if getattr(self.level, "time_remaining", None) is not None:
+            t_limit = getattr(self.level, "time_limit", None) or 1.0
+            t_rem = max(0.0, float(self.level.time_remaining))
+            ratio = t_rem / t_limit
+            urgent = ratio <= 0.20
+
+            if urgent and not self._level_completed:
+                from sound.SoundManager import SoundManager
+                sm = SoundManager.get_instance()
+                if not getattr(sm, "low_time_playing", False):
+                    sm.play_time_warning()
+                sm.play_low_time_music()
+                severity = max(0.0, min(1.0, (0.20 - ratio) / 0.20))
+                pulse = 0.65 + 0.35 * math.sin(now * 6.0)
+                alpha = int((22 + 58 * severity) * pulse)
+                overlay = pygame.Surface((w, h), pygame.SRCALPHA)
+                overlay.fill((220, 30, 40, alpha))
+                screen.blit(overlay, (0, 0))
+
+            if self.game and getattr(self.game, "fontManager", None):
+                rem = max(0, int(math.ceil(t_rem)))
+                mins, secs = divmod(rem, 60)
+                box_w, box_h = 128, 44
+                box_x = w - self.speed_button.width - box_w - 32
+                box_y = 20
+                rect = pygame.Rect(box_x, box_y, box_w, box_h)
+                bg = (52, 26, 32) if urgent else (28, 34, 46)
+                border = (235, 85, 85) if urgent else (70, 82, 105)
+                txt_col = (255, 130, 120) if urgent else (225, 235, 250)
+                pygame.draw.rect(screen, bg, rect, border_radius=10)
+                pygame.draw.rect(screen, border, rect, width=2, border_radius=10)
+                t_surf = self.game.fontManager.renderText(f"{mins:02d}:{secs:02d}", size=20, color=txt_col, font_name="Consolas")
+                screen.blit(t_surf, t_surf.get_rect(center=rect.center))

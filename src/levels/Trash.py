@@ -98,7 +98,7 @@ class Trash:
         self.spritesheet = self.get_spritesheet()
         self.sprite: AnimatedSprite | None = None
         if self.spritesheet and self.visual_variant in self.spritesheet.animations:
-            self.sprite = AnimatedSprite(self.spritesheet, default_anim=self.visual_variant, fps=6.0)
+            self.sprite = AnimatedSprite(self.spritesheet, default_anim=self.visual_variant, fps=3.0)
             frames = self.spritesheet.get_animation(self.visual_variant)
             if frames:
                 # Randomize initial frame index to desynchronize animations
@@ -107,6 +107,10 @@ class Trash:
     def update(self, dt: float = 0.016):
         if self.sprite:
             self.sprite.update(dt)
+
+    @property
+    def is_bin(self) -> bool:
+        return self.trash_type in ("bin", "trash_bin", "basket", "trash_basket")
 
     def get_rect(self) -> pygame.Rect:
         return pygame.Rect(

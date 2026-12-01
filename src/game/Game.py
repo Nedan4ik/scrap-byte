@@ -9,6 +9,7 @@ if TYPE_CHECKING:
 from resources.ResourceLoader import ResourceLoader
 from textures.TextureManager import TextureManager
 from fonts.FontManager import FontManager
+from game.ConfigManager import ConfigManager
 from game.SaveManager import SaveManager
 from sound.SoundManager import SoundManager
 
@@ -35,14 +36,19 @@ class Game:
         if self.debug:
             print("Запускаю игру в режиме отладки.")
 
+        self.configManager = ConfigManager.get_instance()
         self.saveManager = SaveManager("save.bin")
         self.soundManager = SoundManager.get_instance()
+        self.soundManager.set_volume(float(self.configManager.get("sound", "volume", 1.0)))
+        self.soundManager.set_sound_enabled(bool(self.configManager.get("sound", "enabled", True)))
         self.soundManager.play_ambient()
         self.resourceLoader = ResourceLoader(self, lambda resource: self._resourceLoaded(resource))
         self.textureManager = TextureManager()
         self.fontManager = FontManager()
 
         self.window = Window(self, width, height)
+        if bool(self.configManager.get("display", "fullscreen", False)) and not self.window.is_fullscreen:
+            self.window.toggle_fullscreen()
         self.keyboard = Keyboard()
         self.mouse = Mouse()
         self.clock = pygame.time.Clock()
@@ -133,6 +139,8 @@ class Game:
     def close(self):
         if self._currentScreen and hasattr(self._currentScreen, "save_progress"):
             self._currentScreen.save_progress()
+        if hasattr(self, "configManager") and self.configManager:
+            self.configManager.save()
         if hasattr(self, "soundManager") and self.soundManager:
             self.soundManager.stop_all()
         self._running = False

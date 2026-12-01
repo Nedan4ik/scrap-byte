@@ -1,5 +1,6 @@
 from __future__ import annotations
 import math
+import sys
 import pygame
 from screen.components.Widget import Widget
 from coding.ExecutionResult import ExecutionResult
@@ -14,6 +15,8 @@ class CodeTab:
         self.scroll_row: int = 0
         self.scroll_col: int = 0
         self.selection_start: tuple[int, int] | None = None
+        self._undo_stack: list[tuple[list[str], int, int]] = []
+        self._redo_stack: list[tuple[list[str], int, int]] = []
 
 
     @property
@@ -96,10 +99,41 @@ class CodeTab:
         res.append(self.lines[r2][:c2])
         return "\n".join(res)
 
+    def _pushUndo(self):
+        state = (list(self.lines), self.cursor_row, self.cursor_col)
+        if not self._undo_stack or self._undo_stack[-1] != state:
+            self._undo_stack.append(state)
+            if len(self._undo_stack) > 100:
+                self._undo_stack.pop(0)
+        self._redo_stack.clear()
+
+    def undo(self) -> bool:
+        if not self._undo_stack:
+            return False
+        self._redo_stack.append((list(self.lines), self.cursor_row, self.cursor_col))
+        lines, row, col = self._undo_stack.pop()
+        self.lines = list(lines)
+        self.cursor_row = min(row, len(self.lines) - 1)
+        self.cursor_col = min(col, len(self.lines[self.cursor_row]))
+        self.clearSelection()
+        return True
+
+    def redo(self) -> bool:
+        if not self._redo_stack:
+            return False
+        self._undo_stack.append((list(self.lines), self.cursor_row, self.cursor_col))
+        lines, row, col = self._redo_stack.pop()
+        self.lines = list(lines)
+        self.cursor_row = min(row, len(self.lines) - 1)
+        self.cursor_col = min(col, len(self.lines[self.cursor_row]))
+        self.clearSelection()
+        return True
+
     def deleteSelection(self) -> bool:
         sel = self.getSelectionRange()
         if not sel:
             return False
+        self._pushUndo()
         (r1, c1), (r2, c2) = sel
         prefix = self.lines[r1][:c1]
         suffix = self.lines[r2][c2:]
@@ -111,6 +145,7 @@ class CodeTab:
         return True
 
     def insertChar(self, char: str):
+        self._pushUndo()
         if self.hasSelection():
             self.deleteSelection()
 
@@ -135,6 +170,8 @@ class CodeTab:
         if self.hasSelection():
             self.deleteSelection()
             return
+        if self.cursor_col > 0 or self.cursor_row > 0:
+            self._pushUndo()
 
         if self.cursor_col > 0:
             cur = self.lines[self.cursor_row]
@@ -151,8 +188,9 @@ class CodeTab:
         if self.hasSelection():
             self.deleteSelection()
             return
-
         cur = self.lines[self.cursor_row]
+        if self.cursor_col < len(cur) or self.cursor_row < len(self.lines) - 1:
+            self._pushUndo()
         if self.cursor_col < len(cur):
             self.lines[self.cursor_row] = cur[: self.cursor_col] + cur[self.cursor_col + 1 :]
         elif self.cursor_row < len(self.lines) - 1:
@@ -160,6 +198,7 @@ class CodeTab:
             self.lines[self.cursor_row] += nxt
 
     def newline(self):
+        self._pushUndo()
         if self.hasSelection():
             self.deleteSelection()
 
@@ -250,6 +289,7 @@ class CodeTab:
         if self.hasSelection():
             self.deleteSelection()
             return
+        self._pushUndo()
         cur = self.lines[self.cursor_row]
         start_col = self.cursor_col
         if start_col == 0:
@@ -267,6 +307,7 @@ class CodeTab:
         if self.hasSelection():
             self.deleteSelection()
             return
+        self._pushUndo()
         cur = self.lines[self.cursor_row]
         start_col = self.cursor_col
         n = len(cur)
@@ -487,13 +528,19 @@ class Renderer(Widget):
         self.is_executing = False
         self._clipboard_buffer = ""
         self.executing_line: int | None = None
+        self.executing_span: tuple[int, int, int] | None = None
         self.executing_tab_index: int | None = None
         self.anim_exec_line: float = 0.0
         self.anim_exec_alpha: float = 0.0
         self.anim_pulse_timer: float = 0.0
+        self._user_scrolled_during_exec: bool = False
+        self.autocomplete_items: list[tuple[str, bool]] = []
+        self.autocomplete_index: int = 0
+        self.autocomplete_prefix: str = ""
 
         if self.interpretator:
             self.interpretator.on_line_step = self._handleLineStep
+            self.interpretator.on_call_step = self._handleCallStep
 
 
     @property
@@ -597,15 +644,79 @@ class Renderer(Widget):
                 if hasattr(self.ui_font, "set_bold"):
                     self.ui_font.set_bold(True)
 
+    def _ensureScrapInit(self):
+        try:
+            if not pygame.scrap.get_init() and pygame.display.get_surface() is not None:
+                pygame.scrap.init()
+        except Exception:
+            pass
+
     def _setClipboard(self, text: str):
         self._clipboard_buffer = text
+        self._ensureScrapInit()
         try:
             if pygame.scrap.get_init():
                 pygame.scrap.put(pygame.SCRAP_TEXT, text.encode("utf-8"))
         except Exception:
             pass
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                from ctypes import wintypes
+                user32 = ctypes.windll.user32
+                kernel32 = ctypes.windll.kernel32
+                kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+                kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+                kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+                kernel32.GlobalLock.restype = wintypes.LPVOID
+                kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+                user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+                user32.SetClipboardData.restype = wintypes.HANDLE
+                if user32.OpenClipboard(0):
+                    try:
+                        user32.EmptyClipboard()
+                        data = text.encode("utf-16-le") + b"\x00\x00"
+                        h = kernel32.GlobalAlloc(0x0042, len(data))
+                        if h:
+                            ptr = kernel32.GlobalLock(h)
+                            if ptr:
+                                ctypes.memmove(ptr, data, len(data))
+                                kernel32.GlobalUnlock(h)
+                                user32.SetClipboardData(13, h)
+                    finally:
+                        user32.CloseClipboard()
+            except Exception:
+                pass
 
     def _getClipboard(self) -> str:
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                from ctypes import wintypes
+                user32 = ctypes.windll.user32
+                kernel32 = ctypes.windll.kernel32
+                kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+                kernel32.GlobalLock.restype = wintypes.LPVOID
+                kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+                user32.GetClipboardData.argtypes = [wintypes.UINT]
+                user32.GetClipboardData.restype = wintypes.HANDLE
+                if user32.IsClipboardFormatAvailable(13) and user32.OpenClipboard(0):
+                    try:
+                        h = user32.GetClipboardData(13)
+                        if h:
+                            ptr = kernel32.GlobalLock(h)
+                            if ptr:
+                                try:
+                                    text = ctypes.wstring_at(ptr)
+                                    if text:
+                                        return text
+                                finally:
+                                    kernel32.GlobalUnlock(h)
+                    finally:
+                        user32.CloseClipboard()
+            except Exception:
+                pass
+        self._ensureScrapInit()
         try:
             if pygame.scrap.get_init():
                 raw = pygame.scrap.get(pygame.SCRAP_TEXT)
@@ -754,19 +865,24 @@ class Renderer(Widget):
 
         if self.interpretator:
             self.is_executing = True
+            self._user_scrolled_during_exec = False
             self.executing_tab_index = self.active_tab_index
             self.executing_line = 0
+            self.executing_span = None
             self.anim_exec_alpha = 0.0
             self.anim_exec_line = 0.0
             self.interpretator.on_line_step = self._handleLineStep
+            self.interpretator.on_call_step = self._handleCallStep
             self.setStatus("Выполняется...", (241, 196, 15))
 
             def _on_finish(result: ExecutionResult):
                 self.is_executing = False
                 self.executing_line = None
+                self.executing_span = None
                 self.executing_tab_index = None
                 if self.interpretator:
                     self.interpretator.on_line_step = None
+                    self.interpretator.on_call_step = None
                 if result.output:
                     for l in result.output.strip().split("\n"):
                         if l:
@@ -804,12 +920,42 @@ class Renderer(Widget):
                     pass
 
     def _handleLineStep(self, line_no: int | None):
+        if line_no is None:
+            self.executing_line = None
+            self.executing_span = None
+            return
+        if self.executing_span is not None:
+            return
         self.executing_line = line_no
-        if line_no is not None:
+        if self.anim_exec_alpha < 0.08:
+            self.anim_exec_line = float(line_no)
+        tab = self.getCurrentTab()
+        if (
+            tab
+            and not self._user_scrolled_during_exec
+            and self.active_tab_index == getattr(self, "executing_tab_index", self.active_tab_index)
+        ):
+            con_h = self.console_h if self.show_console else 0
+            editor_h = self.height - self.tab_bar_h - self.status_bar_h - con_h
+            visible_rows = max(1, editor_h // self.line_h)
+            if line_no < tab.scroll_row:
+                tab.scroll_row = line_no
+            elif line_no >= tab.scroll_row + visible_rows - 1:
+                tab.scroll_row = max(0, line_no - visible_rows + 2)
+
+    def _handleCallStep(self, span: tuple[int, int, int] | None):
+        self.executing_span = span
+        if span is not None:
+            line_no, _, _ = span
+            self.executing_line = line_no
             if self.anim_exec_alpha < 0.08:
                 self.anim_exec_line = float(line_no)
             tab = self.getCurrentTab()
-            if tab and self.active_tab_index == getattr(self, "executing_tab_index", self.active_tab_index):
+            if (
+                tab
+                and not self._user_scrolled_during_exec
+                and self.active_tab_index == getattr(self, "executing_tab_index", self.active_tab_index)
+            ):
                 con_h = self.console_h if self.show_console else 0
                 editor_h = self.height - self.tab_bar_h - self.status_bar_h - con_h
                 visible_rows = max(1, editor_h // self.line_h)
@@ -817,6 +963,146 @@ class Renderer(Widget):
                     tab.scroll_row = line_no
                 elif line_no >= tab.scroll_row + visible_rows - 1:
                     tab.scroll_row = max(0, line_no - visible_rows + 2)
+
+    def _isAutocompleteEnabled(self) -> bool:
+        return True
+
+    def _updateAutocomplete(self):
+        if not self._isAutocompleteEnabled() or not self.is_focused or self.info_open:
+            self.autocomplete_items = []
+            return
+        tab = self.getCurrentTab()
+        if not tab or tab.hasSelection():
+            self.autocomplete_items = []
+            return
+        line = tab.lines[tab.cursor_row]
+        before = line[: tab.cursor_col]
+        after = line[tab.cursor_col :]
+        if after and (after[0].isalnum() or after[0] == "_"):
+            self.autocomplete_items = []
+            return
+        idx = len(before)
+        while idx > 0 and (before[idx - 1].isalnum() or before[idx - 1] == "_"):
+            idx -= 1
+        prefix = before[idx:]
+        if len(prefix) < 2 or prefix[0].isdigit():
+            self.autocomplete_items = []
+            return
+
+        candidates: list[tuple[str, bool]] = []
+        seen: set[str] = set()
+        allowed_cmds = getattr(self.interpretator, "allowed_drone_commands", None) if self.interpretator else None
+        all_cmds = getattr(self.interpretator, "ALL_DRONE_COMMANDS", set()) if self.interpretator else set()
+        banned_feats = getattr(self.interpretator, "disallowed_features", set()) if self.interpretator else set()
+
+        if self.interpretator and isinstance(self.interpretator.env, dict):
+            hidden = {"game", "level", "drone", "blocks", "trash", "math", "random", "time"}
+            for name, val in self.interpretator.env.items():
+                if name.startswith("_") or name in hidden:
+                    continue
+                if allowed_cmds is not None and name in all_cmds and name not in allowed_cmds:
+                    continue
+                if name not in seen:
+                    seen.add(name)
+                    candidates.append((name, callable(val)))
+
+        for ln in tab.lines:
+            stripped = ln.strip()
+            if stripped.startswith("def ") and "(" in stripped:
+                fn_name = stripped[4 : stripped.index("(")].strip()
+                if fn_name and fn_name.isidentifier() and fn_name not in seen:
+                    seen.add(fn_name)
+                    candidates.append((fn_name, True))
+
+        keywords = [
+            ("for", False), ("if", False), ("elif", False), ("else", False),
+            ("while", False), ("def", False), ("range", True), ("len", True),
+            ("abs", True), ("min", True), ("max", True), ("True", False),
+            ("False", False), ("None", False), ("break", False),
+            ("continue", False), ("return", False),
+        ]
+        for kw, is_fn in keywords:
+            if kw in banned_feats or (kw in ("elif", "else") and "if" in banned_feats) or (kw == "return" and "def" in banned_feats):
+                continue
+            if kw not in seen:
+                seen.add(kw)
+                candidates.append((kw, is_fn))
+
+        pref_low = prefix.lower()
+        matches = [
+            (name, is_fn)
+            for name, is_fn in candidates
+            if name.lower().startswith(pref_low) and name != prefix
+        ]
+        matches.sort(key=lambda it: (not it[0].startswith(prefix), it[0].lower()))
+        self.autocomplete_items = matches[:6]
+        self.autocomplete_prefix = prefix
+        if self.autocomplete_index >= len(self.autocomplete_items):
+            self.autocomplete_index = 0
+
+    def _applyAutocomplete(self, item_idx: int | None = None) -> bool:
+        if not self.autocomplete_items:
+            return False
+        idx = self.autocomplete_index if item_idx is None else item_idx
+        if idx < 0 or idx >= len(self.autocomplete_items):
+            return False
+        tab = self.getCurrentTab()
+        if not tab:
+            return False
+        word, is_fn = self.autocomplete_items[idx]
+        for _ in range(len(self.autocomplete_prefix)):
+            tab.backspace()
+        line = tab.lines[tab.cursor_row]
+        after = line[tab.cursor_col :]
+        if is_fn and not after.startswith("("):
+            tab.insertChar(word + "()")
+        else:
+            tab.insertChar(word)
+        self.autocomplete_items = []
+        self.autocomplete_prefix = ""
+        return True
+
+    def _getAutocompleteRect(self) -> pygame.Rect | None:
+        if not self.autocomplete_items or self.info_open:
+            return None
+        tab = self.getCurrentTab()
+        if not tab:
+            return None
+        con_h = self.console_h if self.show_console else 0
+        editor_top = self.y + self.tab_bar_h
+        editor_bottom = self.y + self.height - self.status_bar_h - con_h
+        code_x = self.x + self.gutter_w
+        cx = code_x + 8 + (tab.cursor_col - tab.scroll_col) * self.char_w
+        cy = editor_top + (tab.cursor_row - tab.scroll_row) * self.line_h
+        item_h = 22
+        box_w = 220
+        box_h = len(self.autocomplete_items) * item_h + 6
+        bx = max(self.x + 8, min(cx, self.x + self.width - box_w - 8))
+        by = cy + self.line_h + 2
+        if by + box_h > editor_bottom:
+            by = max(editor_top, cy - box_h - 2)
+        return pygame.Rect(bx, by, box_w, box_h)
+
+    def _renderAutocomplete(self, screen: pygame.Surface, mouseX: int, mouseY: int):
+        rect = self._getAutocompleteRect()
+        if not rect:
+            return
+        pygame.draw.rect(screen, (24, 28, 38), rect, border_radius=6)
+        pygame.draw.rect(screen, (72, 86, 112), rect, width=1, border_radius=6)
+        item_h = 22
+        for i, (word, is_fn) in enumerate(self.autocomplete_items):
+            iy = rect.y + 3 + i * item_h
+            item_rect = pygame.Rect(rect.x + 3, iy, rect.w - 6, item_h)
+            hovered = item_rect.collidepoint(mouseX, mouseY)
+            if i == self.autocomplete_index or hovered:
+                pygame.draw.rect(screen, (45, 72, 108), item_rect, border_radius=4)
+            tag = "fn" if is_fn else "kw"
+            tag_col = (78, 201, 176) if is_fn else (197, 134, 192)
+            tag_surf = self.ui_font.render(tag, True, tag_col)
+            screen.blit(tag_surf, (item_rect.x + 6, iy + 3))
+            lbl = word + ("()" if is_fn else "")
+            txt_surf = self.ui_font.render(lbl, True, (230, 238, 250))
+            screen.blit(txt_surf, (item_rect.x + 28, iy + 3))
 
     @classmethod
     def highlightLine(cls, line: str) -> list[tuple[str, tuple[int, int, int]]]:
@@ -1142,15 +1428,21 @@ class Renderer(Widget):
             if is_exec_tab and self.anim_exec_alpha > 0.01:
                 exec_y = editor_top + (self.anim_exec_line - tab.scroll_row) * self.line_h
                 pulse = 0.88 + 0.12 * math.sin(self.anim_pulse_timer)
-                bar_alpha = int(self.anim_exec_alpha * 55 * pulse)
+                bar_alpha = int(self.anim_exec_alpha * 70 * pulse)
                 if bar_alpha > 0 and editor_top - self.line_h <= exec_y <= editor_bottom:
-                    hl_surf = pygame.Surface((code_w, self.line_h), pygame.SRCALPHA)
+                    if self.executing_span is not None:
+                        _, cs, ce = self.executing_span
+                        hl_x = code_x + 8 + (cs - tab.scroll_col) * self.char_w - 2
+                        hl_w = max(8, (ce - cs) * self.char_w + 4)
+                    else:
+                        hl_x = code_x
+                        hl_w = code_w
+
+                    hl_surf = pygame.Surface((hl_w, self.line_h), pygame.SRCALPHA)
                     hl_surf.fill((78, 201, 176, bar_alpha))
-                    top_alpha = int(self.anim_exec_alpha * 135 * pulse)
-                    bot_alpha = int(self.anim_exec_alpha * 70 * pulse)
-                    pygame.draw.line(hl_surf, (78, 201, 176, top_alpha), (0, 0), (code_w, 0), 1)
-                    pygame.draw.line(hl_surf, (78, 201, 176, bot_alpha), (0, self.line_h - 1), (code_w, self.line_h - 1), 1)
-                    screen.blit(hl_surf, (code_x, int(round(exec_y))))
+                    border_alpha = int(self.anim_exec_alpha * 210 * pulse)
+                    pygame.draw.rect(hl_surf, (78, 201, 176, border_alpha), (0, 0, hl_w, self.line_h), width=1, border_radius=3)
+                    screen.blit(hl_surf, (hl_x, int(round(exec_y))))
 
                     ind_surf = pygame.Surface((3, self.line_h), pygame.SRCALPHA)
                     ind_surf.fill((78, 201, 176, int(self.anim_exec_alpha * 245 * pulse)))
@@ -1223,6 +1515,9 @@ class Renderer(Widget):
 
         if self.show_console:
             self._renderConsole(screen, mouseX, mouseY)
+
+        if self.autocomplete_items and self.is_focused and not self.info_open:
+            self._renderAutocomplete(screen, mouseX, mouseY)
 
         status_y = self.y + self.height - self.status_bar_h
         pygame.draw.rect(
@@ -1300,9 +1595,19 @@ class Renderer(Widget):
 
         if not self.isHovered(mouseX, mouseY):
             self.is_focused = False
+            self.autocomplete_items = []
             return False
 
         self.is_focused = True
+
+        if button == 1 and self.autocomplete_items:
+            ac_rect = self._getAutocompleteRect()
+            if ac_rect and ac_rect.collidepoint(mouseX, mouseY):
+                idx = (mouseY - ac_rect.y - 3) // 22
+                if 0 <= idx < len(self.autocomplete_items):
+                    self._applyAutocomplete(idx)
+                    return True
+            self.autocomplete_items = []
 
         mods = pygame.key.get_mods()
         ctrl = bool(mods & pygame.KMOD_CTRL)
@@ -1412,6 +1717,8 @@ class Renderer(Widget):
 
         tab = self.getCurrentTab()
         if tab:
+            if self.is_executing:
+                self._user_scrolled_during_exec = True
             tab.scroll_row = max(0, min(len(tab.lines) - 1, tab.scroll_row - scrollY * 3))
             return True
         return False
@@ -1434,6 +1741,10 @@ class Renderer(Widget):
         ctrl = bool(mods & pygame.KMOD_CTRL)
         shift = bool(mods & (pygame.KMOD_SHIFT | pygame.KMOD_CAPS))
 
+        if keyCode == pygame.K_F5:
+            self.runCode()
+            return True
+
         if ctrl:
             if keyCode in (pygame.K_RETURN, pygame.K_KP_ENTER):
                 self.runCode()
@@ -1450,6 +1761,15 @@ class Renderer(Widget):
             if keyCode == pygame.K_a:
                 tab.selectAll()
                 return True
+            if keyCode == pygame.K_z:
+                if shift:
+                    tab.redo()
+                else:
+                    tab.undo()
+                return True
+            if keyCode == pygame.K_y:
+                tab.redo()
+                return True
             if keyCode == pygame.K_c:
                 if tab.hasSelection():
                     self._setClipboard(tab.getSelectedText())
@@ -1462,6 +1782,7 @@ class Renderer(Widget):
             if keyCode == pygame.K_v:
                 clip = self._getClipboard()
                 if clip:
+                    clip = clip.replace("\r\n", "\n").replace("\r", "\n")
                     tab.insertChar(clip)
                 return True
             if keyCode == pygame.K_LEFT:
@@ -1513,14 +1834,30 @@ class Renderer(Widget):
         elif not shift and keyCode in (pygame.K_LEFT, pygame.K_RIGHT, pygame.K_UP, pygame.K_DOWN, pygame.K_HOME, pygame.K_END):
             tab.clearSelection()
 
+        if self.autocomplete_items and not ctrl:
+            if keyCode == pygame.K_DOWN:
+                self.autocomplete_index = (self.autocomplete_index + 1) % len(self.autocomplete_items)
+                return True
+            if keyCode == pygame.K_UP:
+                self.autocomplete_index = (self.autocomplete_index - 1) % len(self.autocomplete_items)
+                return True
+            if keyCode in (pygame.K_TAB, pygame.K_RETURN, pygame.K_KP_ENTER):
+                return self._applyAutocomplete()
+            if keyCode == pygame.K_ESCAPE:
+                self.autocomplete_items = []
+                return True
+
         if keyCode in (pygame.K_RETURN, pygame.K_KP_ENTER):
             tab.newline()
+            self._updateAutocomplete()
             return True
         if keyCode == pygame.K_BACKSPACE:
             tab.backspace()
+            self._updateAutocomplete()
             return True
         if keyCode == pygame.K_DELETE:
             tab.delete()
+            self._updateAutocomplete()
             return True
         if keyCode == pygame.K_TAB:
             tab.tab()
@@ -1554,6 +1891,7 @@ class Renderer(Widget):
 
         if char and char.isprintable():
             tab.insertChar(char)
+            self._updateAutocomplete()
             return True
 
         from game.Game import Game
@@ -1563,21 +1901,26 @@ class Renderer(Widget):
             if last_u and last_u.isprintable():
                 tab.insertChar(last_u)
                 g.keyboard.last_unicode = ""
+                self._updateAutocomplete()
                 return True
 
         if not ctrl:
             if pygame.K_a <= keyCode <= pygame.K_z:
                 letter = chr(keyCode)
                 tab.insertChar(letter.upper() if shift else letter)
+                self._updateAutocomplete()
                 return True
             if shift and keyCode in self.SHIFT_DIGITS:
                 tab.insertChar(self.SHIFT_DIGITS[keyCode])
+                self._updateAutocomplete()
                 return True
             if pygame.K_0 <= keyCode <= pygame.K_9:
                 tab.insertChar(chr(keyCode))
+                self._updateAutocomplete()
                 return True
             if keyCode in self.KEY_MAP:
                 tab.insertChar(self.KEY_MAP[keyCode])
+                self._updateAutocomplete()
                 return True
 
         return False
