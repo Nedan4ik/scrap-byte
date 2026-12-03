@@ -4,4 +4,4 @@ sound:
 display:
   fullscreen: false
 gameplay:
-  speed_multiplier: 4
+  speed_multiplier: 1

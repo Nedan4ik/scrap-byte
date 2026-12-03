@@ -34,13 +34,17 @@ class Interpretator:
         5: ["import"],
     }
 
+    LEVEL_FUNCTION_BANS = {
+        3: ["pos", "bin_pos", "trash_pos", "nearest_trash"],
+    }
+
     ALL_DRONE_COMMANDS = {
         "forward", "turn_left", "turn_right", "turn_to", "left", "right", "pickup", "drop", "unload",
         "activate", "hack",
         "pos", "get_pos", "heading", "heading_name", "angle", "front",
         "is_air", "is_obstacle", "is_moving", "is_turning", "is_busy",
         "can_forward", "front_is_obstacle", "front_is_air", "can_pickup", "has_trash",
-        "is_carrying", "has_cargo", "can_drop", "at_bin", "bin_pos", "trash_pos",
+        "is_carrying", "has_cargo", "can_drop", "at_bin", "bin_pos", "trash_pos", "nearest_trash",
         "can_activate", "at_terminal", "terminal_pos", "gates_open",
         "sleep", "wait", "wait_idle",
     }
@@ -113,6 +117,7 @@ class Interpretator:
     def set_level_restrictions(self, level: int):
         self.level_index = level
         self.set_disallowed_features(self.LEVEL_BANS.get(level, []))
+        self.set_disallowed_functions(self.LEVEL_FUNCTION_BANS.get(level, []))
         if level in self.LEVEL_ALLOWED_COMMANDS:
             self.allowed_drone_commands = set(self.LEVEL_ALLOWED_COMMANDS[level])
         else:
@@ -224,6 +229,18 @@ class Interpretator:
             return []
         return self.level.get_remaining_trash_positions()
 
+    def _nearest_trash(self) -> tuple[int, int] | None:
+        if not self.drone or not self.level or not hasattr(self.level, "get_remaining_trash_positions"):
+            return None
+        trash_positions = self.level.get_remaining_trash_positions()
+        if not trash_positions:
+            return None
+        dc, dr = self.drone.col, self.drone.row
+        return min(
+            trash_positions,
+            key=lambda p: (abs(p[0] - dc) + abs(p[1] - dr), (p[0] - dc) ** 2 + (p[1] - dr) ** 2, p[0], p[1]),
+        )
+
     def _can_activate(self) -> bool:
         if not self.drone or not self.level or not hasattr(self.level, "get_terminal_positions"):
             return False
@@ -287,17 +304,16 @@ class Interpretator:
             "DOWN": 2, "D": 2, "S": 2,
             "LEFT": 3, "L": 3, "W": 3,
         }
-        if isinstance(direction, int):
-            target_h = direction % 4
+        if isinstance(direction, int) and not isinstance(direction, bool):
+            diff = direction % 4
         elif isinstance(direction, str):
             key = direction.strip().upper()
             if key not in dir_map:
-                raise ValueError(f"Неизвестное направление: {direction!r}. Используйте 'UP', 'RIGHT', 'DOWN', 'LEFT' или 0..3")
-            target_h = dir_map[key]
+                raise ValueError(f"Неизвестное направление: {direction!r}. Используйте 'UP', 'RIGHT', 'DOWN', 'LEFT' или 1 / -1")
+            diff = (dir_map[key] - self.drone.heading) % 4
         else:
-            raise TypeError("turn_to() принимает строку ('UP'/'RIGHT'/'DOWN'/'LEFT') или число (0..3)")
+            raise TypeError("turn_to() принимает строку ('UP'/'RIGHT'/'DOWN'/'LEFT') или число (1: вправо, -1: влево)")
 
-        diff = (target_h - self.drone.heading) % 4
         if diff == 1:
             self._cmd_right()
         elif diff == 3:
@@ -503,6 +519,7 @@ class Interpretator:
             "at_bin": self._can_drop,
             "bin_pos": self._bin_pos,
             "trash_pos": self._trash_pos,
+            "nearest_trash": self._nearest_trash,
             "can_activate": self._can_activate,
             "at_terminal": self._can_activate,
             "terminal_pos": self._terminal_pos,

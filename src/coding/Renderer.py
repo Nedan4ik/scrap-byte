@@ -994,11 +994,12 @@ class Renderer(Widget):
         allowed_cmds = getattr(self.interpretator, "allowed_drone_commands", None) if self.interpretator else None
         all_cmds = getattr(self.interpretator, "ALL_DRONE_COMMANDS", set()) if self.interpretator else set()
         banned_feats = getattr(self.interpretator, "disallowed_features", set()) if self.interpretator else set()
+        banned_funcs = getattr(self.interpretator, "disallowed_functions", set()) if self.interpretator else set()
 
         if self.interpretator and isinstance(self.interpretator.env, dict):
             hidden = {"game", "level", "drone", "blocks", "trash", "math", "random", "time"}
             for name, val in self.interpretator.env.items():
-                if name.startswith("_") or name in hidden:
+                if name.startswith("_") or name in hidden or name in banned_funcs:
                     continue
                 if allowed_cmds is not None and name in all_cmds and name not in allowed_cmds:
                     continue

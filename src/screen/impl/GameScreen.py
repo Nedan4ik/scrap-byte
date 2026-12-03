@@ -29,7 +29,8 @@ class GameScreen(Screen):
         SoundManager.get_instance().play_ambient()
         self.last_screen_size: tuple[int, int] = (0, 0)
         self._notified_completion: bool = False
-        self._level_completed: bool = bool(saved and saved.get("completed", False))
+        self._was_previously_completed: bool = bool(saved and saved.get("completed", False))
+        self._level_completed: bool = False
 
         if saved and "camera" in saved and not restart:
             cam = saved["camera"]
@@ -189,7 +190,8 @@ class GameScreen(Screen):
 
         self.level = Levels.get(self.level_index)
         self._initial_layout_snapshot = self.level.to_dict()
-        self._level_completed = bool(saved and saved.get("completed", False))
+        self._was_previously_completed = bool(saved and saved.get("completed", False))
+        self._level_completed = False
         self.interpretator.set_context(level=self.level, drone=self.level.drone)
         self.interpretator.set_level_restrictions(self.level_index)
         self.code_editor.level = self.level
@@ -272,8 +274,8 @@ class GameScreen(Screen):
             self.level.drone.turn_duration = 0.7 / mult
 
     def _calculate_stars(self, lines_count: int, steps_count: int) -> int:
-        par_lines = {1: 18, 2: 16, 3: 18, 4: 28, 5: 32}.get(self.level_index, 24)
-        par_steps = {1: 22, 2: 24, 3: 32, 4: 110, 5: 120}.get(self.level_index, 40)
+        par_lines = {1: 8, 2: 16, 3: 18, 4: 24, 5: 32}.get(self.level_index, 24)
+        par_steps = {1: 8, 2: 24, 3: 32, 4: 150, 5: 120}.get(self.level_index, 40)
         stars = 1
         if lines_count <= par_lines:
             stars += 1
@@ -384,7 +386,7 @@ class GameScreen(Screen):
         if self.game and hasattr(self.game, "saveManager") and self.game.saveManager:
             data = self.level.to_dict()
             all_collected = self.level.is_completed()
-            data["completed"] = all_collected or getattr(self, "_level_completed", False)
+            data["completed"] = all_collected or getattr(self, "_level_completed", False) or getattr(self, "_was_previously_completed", False)
             old_stars = self.game.saveManager.get_level_stars(self.level_index) if hasattr(self.game.saveManager, "get_level_stars") else 0
             cur_stars = getattr(self, "_last_stars", 0)
             best_stars = max(old_stars, cur_stars)
@@ -459,6 +461,7 @@ class GameScreen(Screen):
 
         self.level.update(dt, screen_w=w, screen_h=h, zoom=self.zoom)
         self.level.render(screen, zoom=self.zoom)
+        self._render_hovered_cell_coords(screen, mouseX, mouseY)
 
         if getattr(self.level.drone, "crashed", False) and self._pending_restart_timer is None and not self._level_completed:
             if self.interpretator:
@@ -540,3 +543,83 @@ class GameScreen(Screen):
                 pygame.draw.rect(screen, border, rect, width=2, border_radius=10)
                 t_surf = self.game.fontManager.renderText(f"{mins:02d}:{secs:02d}", size=20, color=txt_col, font_name="Consolas")
                 screen.blit(t_surf, t_surf.get_rect(center=rect.center))
+
+    def _get_hovered_cell(self, mouseX: int, mouseY: int) -> tuple[int, int] | None:
+        if self.level_index < 3 or self.is_dragging:
+            return None
+        if self.code_editor.visible and self.code_editor.isHovered(mouseX, mouseY):
+            return None
+        if hasattr(self, "speed_button") and self.speed_button and self.speed_button.visible and self.speed_button.isHovered(mouseX, mouseY):
+            return None
+        world_x = self.level.camera_x + mouseX / self.zoom
+        world_y = self.level.camera_y + mouseY / self.zoom
+        col, row = self.level.world_to_grid(world_x, world_y)
+        if not (0 <= col < self.level.cols and 0 <= row < self.level.rows):
+            return None
+        if self.level.is_air(col, row):
+            return None
+        return col, row
+
+    def _render_hovered_cell_coords(self, screen: pygame.Surface, mouseX: int, mouseY: int):
+        hovered = self._get_hovered_cell(mouseX, mouseY)
+        if hovered is None:
+            return
+        col, row = hovered
+        w, h = screen.get_size()
+
+        tile_px = max(1, int(math.ceil(self.level.tile_size * self.zoom)))
+        draw_x = int((self.level.origin_x + col * self.level.tile_size - self.level.camera_x) * self.zoom)
+        draw_y = int((self.level.origin_y + row * self.level.tile_size - self.level.camera_y) * self.zoom)
+        depth = max(1, int(round(tile_px * 5.0 / 56.0)))
+        top_h = max(1, tile_px - depth)
+
+        blk = self.level.blocks[row][col]
+        if getattr(blk, "is_obstacle", False):
+            accent = (245, 165, 75)
+        elif getattr(blk, "is_gate", False):
+            accent = (70, 210, 145) if getattr(blk, "gate_open", False) else (235, 85, 110)
+        elif getattr(blk, "is_terminal", False):
+            accent = (80, 215, 165) if getattr(blk, "terminal_activated", False) else (86, 185, 255)
+        else:
+            accent = (96, 200, 255)
+
+        if tile_px >= 4 and top_h >= 4:
+            hl = pygame.Surface((tile_px, top_h), pygame.SRCALPHA)
+            hl.fill((*accent, 34))
+            screen.blit(hl, (draw_x, draw_y))
+
+            arm = max(4, min(11, tile_px // 4))
+            x1, y1 = draw_x, draw_y
+            x2, y2 = draw_x + tile_px - 1, draw_y + top_h - 1
+            for cx, cy, sx, sy in ((x1, y1, 1, 1), (x2, y1, -1, 1), (x1, y2, 1, -1), (x2, y2, -1, -1)):
+                pygame.draw.line(screen, accent, (cx, cy), (cx + sx * arm, cy), 2)
+                pygame.draw.line(screen, accent, (cx, cy), (cx, cy + sy * arm), 2)
+
+        label = f"({col}, {row})"
+        if self.game and getattr(self.game, "fontManager", None):
+            txt_surf = self.game.fontManager.renderText(label, size=15, color=(228, 240, 255), font_name="Consolas")
+        else:
+            font = pygame.font.SysFont("Consolas", 15)
+            txt_surf = font.render(label, True, (228, 240, 255))
+
+        pad_x, pad_y = 9, 4
+        dot_r = 3
+        dot_gap = 6
+        pill_w = pad_x * 2 + dot_r * 2 + dot_gap + txt_surf.get_width()
+        pill_h = max(24, txt_surf.get_height() + pad_y * 2)
+
+        pill_x = max(8, min(w - pill_w - 8, draw_x + (tile_px - pill_w) // 2))
+        pill_y = draw_y - pill_h - 8
+        if pill_y < 8:
+            pill_y = min(h - pill_h - 8, draw_y + tile_px + 8)
+
+        shadow_surf = pygame.Surface((pill_w, pill_h), pygame.SRCALPHA)
+        pygame.draw.rect(shadow_surf, (0, 0, 0, 115), (0, 0, pill_w, pill_h), border_radius=7)
+        screen.blit(shadow_surf, (pill_x, pill_y + 2))
+
+        pill_surf = pygame.Surface((pill_w, pill_h), pygame.SRCALPHA)
+        pygame.draw.rect(pill_surf, (16, 22, 34, 228), (0, 0, pill_w, pill_h), border_radius=7)
+        pygame.draw.rect(pill_surf, (*accent, 210), (0, 0, pill_w, pill_h), width=1, border_radius=7)
+        pygame.draw.circle(pill_surf, accent, (pad_x + dot_r, pill_h // 2), dot_r)
+        pill_surf.blit(txt_surf, (pad_x + dot_r * 2 + dot_gap, (pill_h - txt_surf.get_height()) // 2))
+        screen.blit(pill_surf, (pill_x, pill_y))
